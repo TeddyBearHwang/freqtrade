@@ -82,6 +82,51 @@ class Binance(Exchange):
         super().__init__(*args, **kwargs)
         self._spot_delist_schedule_cache: FtTTLCache = FtTTLCache(maxsize=100, ttl=300)
 
+    def _init_ccxt(
+        self,
+        exchange_config: dict,
+        sync: bool,
+        ccxt_kwargs: dict,
+    ):
+        """
+        Override to disable ccxt's fetch_currencies when Binance Futures
+        testnet URLs are configured. fetch_currencies calls spot sapi
+        endpoints whose route keys are not in the testnet urls.api override,
+        which makes load_markets leak to mainnet and fail with -2008
+        (Invalid Api-Key ID). Futures-only trading does not need currency
+        enumeration, so skipping it is safe.
+        """
+        api = super()._init_ccxt(exchange_config, sync, ccxt_kwargs)
+        try:
+            api_urls = getattr(api, "urls", {}).get("api", {})
+            if isinstance(api_urls, dict) and any(
+                "testnet.binancefuture.com" in str(v) for v in api_urls.values()
+            ):
+                api.has["fetchCurrencies"] = False
+                # Restrict fetch_markets to linear (USDT-M futures) only.
+                # Default is ['spot', 'linear', 'inverse']; spot uses
+                # publicGetExchangeInfo and inverse uses dapiPublicGetExchangeInfo,
+                # neither of which is served by testnet.binancefuture.com — they
+                # leak to mainnet and fail with -2008 Invalid Api-Key ID.
+                if not isinstance(api.options.get("fetchMarkets"), dict):
+                    api.options["fetchMarkets"] = {}
+                api.options["fetchMarkets"]["types"] = ["linear"]
+                # fetchMargins triggers sapi calls; disable defensively.
+                api.options["fetchMargins"] = False
+                logger.info(
+                    "Binance Futures testnet detected — disabled ccxt "
+                    "fetchCurrencies and restricted fetchMarkets to linear "
+                    "on %s client to prevent spot/inverse mainnet leak.",
+                    "sync" if sync else "async",
+                )
+        except Exception as e:
+            logger.warning(
+                "Testnet fetchCurrencies disable failed on %s client: %s",
+                "sync" if sync else "async",
+                e,
+            )
+        return api
+
     def get_proxy_coin(self) -> str:
         """
         Get the proxy coin for the given coin
@@ -124,7 +169,7 @@ class Binance(Exchange):
                 assets_margin = self._api.fapiPrivateGetMultiAssetsMargin()
                 self._log_exchange_response("multi_asset_margin", assets_margin)
                 msg = ""
-                if position_side.get("dualSidePosition") is True:
+                if position_side.get("dualSidePosition") is True and not self.hedge_mode:
                     msg += (
                         "\nHedge Mode is not supported by freqtrade. "
                         "Please change 'Position Mode' on your binance futures account."
